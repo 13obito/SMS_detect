@@ -8,9 +8,15 @@ import pandas as pd
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score
 
 
-def metrics(y, predicted) -> dict:
+def metrics(y, predicted, probabilities=None) -> dict:
+    """Threshold metrics, optionally with AP from unthresholded spam probabilities.
+
+    AP is undefined without positive examples and is left missing in that case.
+    Selection calls omit probabilities: AP never changes the F1 selection rule.
+    """
     y, predicted = np.asarray(y, dtype=int), np.asarray(predicted, dtype=int)
     if y.shape != predicted.shape or not np.isin(y, [0, 1]).all() or not np.isin(predicted, [0, 1]).all():
         raise ValueError("Labels and predictions must be aligned binary arrays.")
@@ -18,13 +24,21 @@ def metrics(y, predicted) -> dict:
     fp = int(((y == 0) & (predicted == 1)).sum())
     tn = int(((y == 0) & (predicted == 0)).sum())
     fn = int(((y == 1) & (predicted == 0)).sum())
-    return {"n_messages": len(y), "n_spam": tp + fn, "n_ham": tn + fp,
+    result = {"n_messages": len(y), "n_spam": tp + fn, "n_ham": tn + fp,
             "spam_precision": tp / (tp + fp) if tp + fp else 0.0,
             "spam_recall": tp / (tp + fn) if tp + fn else 0.0,
             "spam_f1": 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0,
             "ham_fpr": fp / (fp + tn) if fp + tn else np.nan,
             "accuracy": (tp + tn) / len(y) if len(y) else np.nan,
             "tn": tn, "fp": fp, "fn": fn, "tp": tp}
+    if probabilities is not None:
+        probabilities = np.asarray(probabilities, dtype=float)
+        if (probabilities.shape != y.shape or probabilities.ndim != 1
+                or not np.isfinite(probabilities).all()
+                or ((probabilities < 0) | (probabilities > 1)).any()):
+            raise ValueError("Spam probabilities must be aligned, finite values between 0 and 1.")
+        result["spam_ap"] = float(average_precision_score(y, probabilities)) if tp + fn else np.nan
+    return result
 
 
 def build_vectorizer(representation: str, config: dict) -> TfidfVectorizer:

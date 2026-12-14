@@ -6,7 +6,7 @@ from pathlib import Path
 
 from sms_spam.common import read_json, validate_config
 from sms_spam.data import download_data, prepare
-from sms_spam.experiments import final_evaluation, run_midsemester, tune
+from sms_spam.experiments import final_evaluation, run_midsemester, stage_path, tune
 
 
 def main():
@@ -33,8 +33,24 @@ def main():
             sub.add_argument("--bootstrap-unit", choices=["message", "group"], default="message")
     final = commands.add_parser("final", help="Evaluate the reserved test set using frozen settings. Run only at project end.")
     final.add_argument("--frozen-run", default="frozen_development")
+    report = commands.add_parser("report", help="Regenerate report tables and figures from saved final results only.")
+    report.add_argument("--frozen-run", default="frozen_development")
+    review = commands.add_parser("review", help="Prepare or summarize human review of seen validation edits only.")
+    review.add_argument("--run-name", default="development_review")
+    review.add_argument("--seed", type=int, default=None, help="Prepared development split; defaults to the first configured seed.")
+    review.add_argument("--summary-only", action="store_true", help="Summarize existing review forms without reading data or generating edits.")
     args = parser.parse_args()
     root = args.workspace.resolve()
+    if args.command == "report":
+        from sms_spam.final_report import export_final_report
+        print(export_final_report(root, args.frozen_run))
+        return
+    if args.command == "review" and args.summary_only:
+        from sms_spam.review import summarize_reviews
+        out = stage_path(root, args.run_name)
+        print(summarize_reviews(out).to_string(index=False))
+        print(f"Review summaries: {out}")
+        return
     if args.command == "download":
         print(download_data(root))
         return
@@ -43,7 +59,10 @@ def main():
         return
     config = read_json(args.config)
     validate_config(config)
-    if args.command == "prepare":
+    if args.command == "review":
+        from sms_spam.review import prepare_review
+        print(prepare_review(root, config, args.run_name, args.seed))
+    elif args.command == "prepare":
         prepare(root, config, args.download)
     elif args.command in ["midsemester", "compare"]:
         run_midsemester(root, config, args.download, args.command == "compare", args.run_name)

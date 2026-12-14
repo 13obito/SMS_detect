@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -181,8 +183,24 @@ def test_all_stages_on_synthetic_fixture_keep_real_test_untouched(tmp_path, conf
     review.write_bytes(original_review + b"\n")
     run_midsemester(tmp_path, config)
     assert review.read_bytes() == original_review + b"\n"
+    # A prior standalone review manifest must not hide a new sample on rerun.
+    from sms_spam.review import prepare_review
+    prepare_review(tmp_path, config, run_name='midsemester')
+    run_midsemester(tmp_path, dict(config, edit_probability=1.0))
+    active = read_json(out / 'review_manifest.json')['files']
+    assert len(active) == 1 and active[0]['edit_probability'] == 1.0
+    assert set(read_csv(out / 'review_summary.csv').review_file) == {active[0]['path']}
+    assert review.read_bytes() == original_review + b"\n"
     compare = run_midsemester(tmp_path, config, compare=True)
-    assert set(read_csv(compare / "validation_metrics.csv").model) == {"word_baseline", "character_baseline"}
+    compare_metrics = read_csv(compare / "validation_metrics.csv")
+    assert set(compare_metrics.model) == {"word_baseline", "character_baseline"}
+    assert compare_metrics.spam_ap.between(0, 1).all()
+    review_dir = prepare_review(tmp_path, config)
+    assert len(list((review_dir / 'manual_review').glob('*.csv'))) == 2
+    cli = Path(__file__).resolve().parents[1] / 'run_experiments.py'
+    completed = subprocess.run([sys.executable, str(cli), '--workspace', str(tmp_path),
+                                'review', '--summary-only'], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
     frozen_dir = tune(tmp_path, config, low_fpr=True, rates=[0.1, 0.2, 0.3])
     frozen = read_json(frozen_dir / "frozen_manifest.json")
     assert len(frozen["models"]) == 8
@@ -196,6 +214,20 @@ def test_all_stages_on_synthetic_fixture_keep_real_test_untouched(tmp_path, conf
     assert "swap_p0.2" in set(final_predictions.condition)
     assert len(read_csv(result / "test_metrics_by_seed.csv")) == 2 * 4 * 10 * 2
     assert (result / "paired_bootstrap_contrasts.csv").exists()
+    final_metrics = read_csv(result / 'test_metrics_by_seed.csv')
+    assert final_metrics.spam_ap.between(0, 1).all()
+    for _, group in final_metrics.groupby(['seed', 'model', 'condition']):
+        assert group.spam_ap.nunique() == 1  # AP is identical at both operating points
+    assert (result / 'cross_model_counts.csv').exists()
+    assert (result / 'report').is_dir()
+    saved_predictions = (result / 'test_predictions.csv').read_bytes()
+    # report does not depend on current config, model files or raw held-out messages.
+    # Running it before the deliberate test-file corruption below also exercises CLI routing.
+    completed = subprocess.run([sys.executable, str(cli), '--workspace', str(tmp_path),
+                                '--config', str(tmp_path / 'absent-config.json'), 'report'],
+                               capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert (result / 'test_predictions.csv').read_bytes() == saved_predictions
     assert (tmp_path / "data/processed/test_reserved.csv").read_bytes() == reserved_before
     # A modified test file must be rejected, never accepted as the frozen holdout.
     (tmp_path / "data/processed/test_reserved.csv").write_bytes(reserved_before + b"\n")

@@ -1,5 +1,7 @@
 ﻿# SMS Spam Detection Under Character Obfuscation
 
+[中文实验说明](README.zh-CN.md)
+
 This project tests how small changes to text affect SMS spam detection. It uses TF-IDF and Logistic Regression to classify messages as spam or ham (non-spam).
 
 The experiments compare word and character features, with and without edited training examples. Text changes include replacing letters with numbers, adding spaces inside words, and swapping nearby letters.
@@ -27,6 +29,13 @@ Compare word and character TF-IDF using the same baseline settings:
 python run_experiments.py compare
 ```
 
+To check whether edited validation messages are still readable and keep their labels, generate the review forms. Fill in the two CSV files under `results/development_review/manual_review/` before running the second command.
+
+```bash
+python run_experiments.py review
+python run_experiments.py review --summary-only
+```
+
 Tune models with and without edited training examples, then save the selected settings:
 
 ```bash
@@ -39,6 +48,12 @@ Run the final test only after the model settings are fixed:
 python run_experiments.py final --frozen-run frozen_development
 ```
 
+The final evaluation exports tables and plots to `results/frozen_development/final_test/report/`. To regenerate them from saved results without fitting models or running test predictions again, use the same frozen run name.
+
+```bash
+python run_experiments.py report --frozen-run frozen_development
+```
+
 Default settings are in `config.json`. For more options, run `python run_experiments.py --help`.
 
 ## Results
@@ -49,9 +64,9 @@ Results are saved in:
 - `results/representation_comparison/` for the word and character comparison.
 - `results/frozen_development/` for tuned models, with final test results in `final_test/`.
 
-Outputs include precision, recall, F1, the false positive rate for ham, plots, predictions, and error examples. For the midsemester report, start with `report_fill_in.txt` and the three `table*.csv` files. Tables with `_percent` in the name use percentages; other metric tables use values from 0 to 1.
+Outputs include average precision (AP), precision, recall, F1, the false positive rate for ham, plots, predictions, and error examples. For the midsemester report, start with `report_fill_in.txt` and the three `table*.csv` files. Raw scores range from 0 to 1. Fields marked `_percent` use percentages, and `_pp` denotes percentage points.
 
-The files in `manual_review/` need to be checked by hand for readability and whether the edited messages keep their original meaning.
+The `compare` and `final` commands also write `cross_model_counts.csv` and `cross_model_examples.csv`. These files compare predictions from different models on the same messages and edits. AP uses unthresholded scores. Validation still selects the decision threshold using spam F1.
 
 ## Project files
 

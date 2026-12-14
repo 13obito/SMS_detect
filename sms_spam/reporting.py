@@ -9,11 +9,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from .common import object_hash, read_csv, read_json, write_csv, write_json
+from .common import read_csv, read_json, write_csv, write_json
 from .model import metrics
 from .perturb import SUBSTITUTIONS, edit_statistics
 
-METRICS = ["spam_precision", "spam_recall", "spam_f1", "ham_fpr"]
+METRICS = ["spam_precision", "spam_recall", "spam_f1", "ham_fpr", "spam_ap"]
 METRIC_LABELS = ["Spam precision", "Spam recall", "Spam F1", "Ham FPR"]
 
 
@@ -64,22 +64,11 @@ def baseline_figures(scores: pd.DataFrame, out: Path) -> None:
     save_figure(fig, out / "figures" / "baseline_confusion_matrices")
 
 
-def write_manual_review(edited: pd.DataFrame, out: Path, per_class: int, seed: int) -> Path:
-    samples = []
-    for label in ["ham", "spam"]:
-        subset = edited[(edited.label == label) & edited.changed]
-        samples.append(subset.sample(n=min(per_class, len(subset)), random_state=seed))
-    sample = pd.concat(samples).sort_values(["label", "source_id"])
-    columns = ["source_id", "label", "original_text", "text", "eligible_words", "edited_words"]
-    sample = sample[columns].copy()
-    identity = object_hash(sample.to_dict(orient="records"))[:12]
-    path = out / "manual_review" / f"validation_substitution_{identity}.csv"
-    if not path.exists():
-        for name in ["readable_yes_no", "label_preserved_yes_no", "reviewer", "notes"]:
-            sample[name] = ""
-        write_csv(sample, path)
-    # A repeat run never overwrites the human's notes or marks the task completed.
-    return path
+def write_manual_review(edited: pd.DataFrame, out: Path, per_class: int, seed: int,
+                        kind: str = "substitution", evaluation_seed: int | None = None) -> Path:
+    """Compatibility entry point for the generalized development review exporter."""
+    from .review import write_manual_review as export_review
+    return export_review(edited, out, per_class, seed, kind, evaluation_seed)
 
 
 def error_slices(predictions: pd.DataFrame) -> pd.DataFrame:
@@ -101,7 +90,7 @@ def error_slices(predictions: pd.DataFrame) -> pd.DataFrame:
             subset = frame[mask]
             if len(subset):
                 rows.append({**identity, "slice": name,
-                             **metrics(subset.y, subset.predicted_y)})
+                             **metrics(subset.y, subset.predicted_y, subset.spam_probability)})
     return pd.DataFrame(rows)
 
 
@@ -121,7 +110,7 @@ def changed_source_comparison(predictions: pd.DataFrame) -> pd.DataFrame:
                 raise ValueError("Changed-only comparisons must pair the same clean sources.")
             for evaluated, subset in [("clean", clean_subset), ("edited", changed)]:
                 rows.append({**identity, "edit_condition": condition, "evaluated_text": evaluated,
-                             **metrics(subset.y, subset.predicted_y)})
+                             **metrics(subset.y, subset.predicted_y, subset.spam_probability)})
     return pd.DataFrame(rows)
 
 
@@ -180,7 +169,22 @@ def export_midsemester(root: Path, out: Path, config: dict, seed: int,
     write_csv(error_slices(predictions), out / "error_slices.csv")
     write_csv(changed_source_comparison(predictions), out / "changed_source_comparison.csv")
     pairs = paired_cases(predictions, out)
-    review = write_manual_review(conditions["substitution"], out, config["manual_review_per_class"], seed)
+    review = write_manual_review(conditions["substitution"], out, config["manual_review_per_class"], seed,
+                                 evaluation_seed=config["evaluation_edit_seed"])
+    # The current validation run defines its active review sample. Old sheets
+    # and human notes stay on disk, even if this directory held a prior review.
+    write_json(out / "review_manifest.json", {
+        "stage": "validation_manual_review", "partition": "validation",
+        "test_predictions_computed": False,
+        "files": [{"path": review.relative_to(out).as_posix(), "condition": "substitution",
+                   "partition": "validation", "split_seed": seed,
+                   "evaluation_edit_seed": config["evaluation_edit_seed"],
+                   "edit_probability": config["edit_probability"]}],
+    })
+    from .review import summarize_reviews
+    review_summary = summarize_reviews(out)
+    current_review = review_summary[(review_summary.review_file == review.relative_to(out).as_posix())
+                                    & (review_summary.label == "all")].iloc[0]
     word = scores[scores.model == "word_baseline"].set_index("condition")
     delta = {name + "_change_percentage_points": float((word.loc["substitution", name] - word.loc["clean", name]) * 100)
              for name in METRICS}
@@ -190,7 +194,8 @@ def export_midsemester(root: Path, out: Path, config: dict, seed: int,
               "changes": delta, "substitution_statistics": statistics.to_dict(orient="records"),
               "data_audit": read_json(processed / "data_audit.json"), "models": model_info,
               "example": pairs.iloc[0].to_dict(), "manual_review_file": str(review.relative_to(out)),
-              "manual_review_status": "Pending human review; no readability or label-preservation finding is claimed."}
+              "manual_review_status": f"{int(current_review.n_complete)} of {int(current_review.n_sampled)} "
+                                      "sample pairs have complete human judgments; see review_summary.csv."}
     write_json(out / "report_values.json", values)
     c, e = word.loc["clean"], word.loc["substitution"]
     stats = statistics[statistics.label == "all"].iloc[0]
@@ -206,6 +211,8 @@ Validation messages: {int(c.n_messages)}
 Changed messages: {int(stats.n_changed)} ({stats.fraction_changed * 100:.2f}%)
 Edited eligible words: {int(stats.edited_words)} / {int(stats.eligible_words)} ({stats.realized_edit_rate * 100:.2f}%)
 Spam F1: clean {c.spam_f1 * 100:.2f}%, edited {e.spam_f1 * 100:.2f}%.
+Spam average precision: clean {c.spam_ap * 100:.2f}%, edited {e.spam_ap * 100:.2f}%.
+AP is calculated from probabilities and does not depend on the classification threshold.
 F1 change (edited minus clean): {delta['spam_f1_change_percentage_points']:+.2f} percentage points.
 Spam recall: clean {c.spam_recall * 100:.2f}%, edited {e.spam_recall * 100:.2f}%.
 Ham FPR: clean {c.ham_fpr * 100:.2f}%, edited {e.ham_fpr * 100:.2f}%.
@@ -240,16 +247,18 @@ are zero. Do not interpret a zero-support slice as evidence of good performance.
 
 
 def aggregate_scores(scores: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
-    grouped = scores.groupby(keys, dropna=False)[METRICS].agg(["mean", "std"])
+    available = [name for name in METRICS if name in scores]
+    grouped = scores.groupby(keys, dropna=False)[available].agg(["mean", "std"])
     grouped.columns = [f"{metric}_{statistic}" for metric, statistic in grouped.columns]
     return grouped.reset_index()
 
 
 def robustness_changes(scores: pd.DataFrame) -> pd.DataFrame:
     keys = [c for c in ["seed", "model", "operating_point"] if c in scores]
-    clean = scores[scores.condition == "clean"][[*keys, *METRICS]]
+    available = [name for name in METRICS if name in scores]
+    clean = scores[scores.condition == "clean"][[*keys, *available]]
     paired = scores[scores.condition != "clean"].merge(clean, on=keys, suffixes=("", "_clean"), validate="m:1")
-    for name in METRICS:
+    for name in available:
         paired[name + "_change_pp"] = 100 * (paired[name] - paired[name + "_clean"])
     paired["f1_drop_pp"] = -paired.spam_f1_change_pp
     return paired
@@ -258,14 +267,23 @@ def robustness_changes(scores: pd.DataFrame) -> pd.DataFrame:
 def final_figures(summary: pd.DataFrame, out: Path) -> None:
     primary = summary[summary.operating_point == "selected_f1"]
     conditions = list(dict.fromkeys(primary.condition))
-    fig, ax = plt.subplots(figsize=(10, 5), layout="constrained")
+    fig, ax = plt.subplots(figsize=(max(10, 1.2 * len(conditions)), 5.5), layout="constrained")
     models = list(dict.fromkeys(primary.model))
     x, width = np.arange(len(conditions)), 0.8 / len(models)
     for i, model in enumerate(models):
         values = primary[primary.model == model].set_index("condition").loc[conditions]
-        ax.bar(x + (i - (len(models) - 1) / 2) * width, values.spam_f1_mean * 100,
-               width, yerr=values.spam_f1_std.fillna(0) * 100, capsize=3, label=model.replace("_", " "))
-    ax.set(xticks=x, xticklabels=conditions, ylabel="Spam F1 (%)", ylim=(0, 110),
+        positions = x + (i - (len(models) - 1) / 2) * width
+        ax.bar(positions, values.spam_f1_mean * 100, width, label=model.replace("_", " "))
+        finite = values.spam_f1_std.notna().to_numpy()
+        if finite.any():
+            ax.errorbar(positions[finite], values.spam_f1_mean.to_numpy()[finite] * 100,
+                        yerr=values.spam_f1_std.to_numpy()[finite] * 100,
+                        fmt="none", color="black", capsize=3, linewidth=1)
+    ax.set(xticks=x, xticklabels=[c.replace("_p", "\np = ") for c in conditions],
+           xlabel="Evaluation condition", ylabel="Spam F1 (%)", ylim=(0, 110),
            title="Frozen test evaluation: mean and sample SD across split seeds")
-    ax.legend(loc="lower center", bbox_to_anchor=(0.5, -0.25), ncol=2, frameon=False, fontsize=9)
+    ax.tick_params(axis="x", labelsize=9)
+    ax.legend(loc="lower center", bbox_to_anchor=(0.5, -0.35), ncol=2, frameon=False, fontsize=9)
+    fig.supxlabel("Source: saved frozen test metrics. Shared test sources across fitted seeds; undefined SD omitted.",
+                  fontsize=8)
     save_figure(fig, out / "figures" / "final_robustness")

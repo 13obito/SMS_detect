@@ -51,9 +51,12 @@ def run_midsemester(root: Path, config: dict, download: bool = False, compare: b
             result = predict(bundle, frame).assign(model=name, seed=seed, partition="validation")
             predictions.append(result)
             scores.append({"model": name, "condition": kind, "seed": seed, "partition": "validation",
-                           **metrics(result.y, result.predicted_y)})
+                           **metrics(result.y, result.predicted_y, result.spam_probability)})
     prediction_frame, score_frame = pd.concat(predictions, ignore_index=True), pd.DataFrame(scores)
     export_midsemester(root, out, config, seed, score_frame, prediction_frame, conditions, info)
+    if compare:
+        from .analysis import cross_model_cases
+        cross_model_cases(prediction_frame, out)
     write_csv(robustness_changes(score_frame), out / "robustness_changes.csv")
     manifest = environment(root, config, "representation_comparison" if compare else "midsemester")
     manifest.update({"data_fingerprint": prepared["preparation_fingerprint"], "test_predictions_computed": False,
@@ -127,12 +130,14 @@ def tune(root: Path, config: dict, download: bool = False, run_name: str = "froz
                 result = predict(bundle, frame).assign(seed=seed, model=name, operating_point="selected_f1")
                 validation_predictions.append(result)
                 validation_scores.append({"seed": seed, "model": name, "condition": kind,
-                                          "operating_point": "selected_f1", **metrics(result.y, result.predicted_y)})
+                                          "operating_point": "selected_f1",
+                                          **metrics(result.y, result.predicted_y, result.spam_probability)})
                 if low_fpr:
                     result_low = predict(bundle, frame, low_threshold).assign(seed=seed, model=name, operating_point="low_fpr")
                     validation_predictions.append(result_low)
                     validation_scores.append({"seed": seed, "model": name, "condition": kind,
-                                              "operating_point": "low_fpr", **metrics(result_low.y, result_low.predicted_y)})
+                                              "operating_point": "low_fpr",
+                                              **metrics(result_low.y, result_low.predicted_y, result_low.spam_probability)})
     write_csv(pd.DataFrame(trials), out / "validation_selection_trials.csv")
     score_frame = pd.DataFrame(validation_scores)
     write_csv(score_frame, out / "validation_metrics_by_seed.csv")
@@ -141,6 +146,8 @@ def tune(root: Path, config: dict, download: bool = False, run_name: str = "froz
     write_csv(pd.concat(edit_stats, ignore_index=True), out / "perturbation_statistics.csv")
     frozen = environment(root, config, "frozen_validation_selection")
     frozen.update({"data_fingerprint": prepared["preparation_fingerprint"],
+                   "data_partitions": read_csv(root / "data" / "processed" / "split_counts.csv").to_dict(orient="records"),
+                   "data_audit": prepared["audit"],
                    "prepared_manifest_sha256": file_hash(root / "data" / "processed" / "manifest.json"),
                    "test_sha256": prepared["file_sha256"]["test_reserved.csv"],
                    "test_edit_rates": rates, "bootstrap_unit": bootstrap_unit, "low_fpr_enabled": low_fpr,
@@ -191,7 +198,7 @@ def final_evaluation(root: Path, frozen_name: str) -> Path:
                 predictions.append(result)
                 scores.append({"seed": item["seed"], "model": item["model"], "condition": kind,
                                "operating_point": operating, "threshold": threshold,
-                               **metrics(result.y, result.predicted_y)})
+                               **metrics(result.y, result.predicted_y, result.spam_probability)})
     prediction_frame, score_frame = pd.concat(predictions, ignore_index=True), pd.DataFrame(scores)
     write_csv(prediction_frame, out / "test_predictions.csv")
     write_csv(score_frame, out / "test_metrics_by_seed.csv")
@@ -208,6 +215,8 @@ def final_evaluation(root: Path, frozen_name: str) -> Path:
     write_csv(prediction_frame[~prediction_frame.correct], out / "test_errors.csv")
     write_csv(error_slices(prediction_frame), out / "test_error_slices.csv")
     write_csv(changed_source_comparison(prediction_frame), out / "test_changed_source_comparison.csv")
+    from .analysis import cross_model_cases
+    cross_model_cases(prediction_frame, out)
     print("Computing paired bootstrap intervals...", flush=True)
     intervals = paired_bootstrap(prediction_frame, config["bootstrap_replicates"], config["bootstrap_seed"],
                                  frozen["bootstrap_unit"])
@@ -215,6 +224,7 @@ def final_evaluation(root: Path, frozen_name: str) -> Path:
     final_figures(summary, out)
     manifest = environment(root, config, "final_test")
     manifest.update({"frozen_manifest_sha256": file_hash(run / "frozen_manifest.json"),
+                     "artifact_sha256": {p.name: file_hash(p) for p in sorted(out.glob("*.csv"))},
                      "n_test_sources": len(test), "test_edit_rates": frozen["test_edit_rates"],
                      "bootstrap_unit": frozen["bootstrap_unit"],
                      "bootstrap_interpretation": "95% percentile intervals for differences of mean seed-specific "
@@ -222,5 +232,7 @@ def final_evaluation(root: Path, frozen_name: str) -> Path:
                      "Seed variation is reported separately as sample SD, not treated as independent test messages.",
                      "low_fpr_interpretation": "The empirical validation ham FPR target is not a test guarantee."})
     write_json(out / "run_manifest.json", manifest)
+    from .final_report import export_final_report
+    export_final_report(root, frozen_name)
     print(f"Final test artifacts: {out}", flush=True)
     return out
